@@ -1,0 +1,35 @@
+
+:root {
+  font-family: Inter, Arial, sans-serif;
+  color: #f0f2f8;
+  background: #0b0d12;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background: #0b0d12;
+  color: #f0f2f8;
+}
+
+h1, h2, h3, p {
+  color: inherit;
+}
+
+button, input {
+  font: inherit;
+}
