@@ -1121,3 +1121,67 @@ h1 span {
     height: 280px;
   }
 }
+
+/* Ride creation and joining layout fix */
+.ride-code-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+
+.ride-code-panel .section-icon {
+  flex: 0 0 auto;
+}
+
+.ride-code-panel .bottom-copy {
+  flex: 1 1 220px;
+  min-width: 200px;
+}
+
+.ride-code-panel .bottom-copy h3,
+.ride-code-panel .bottom-copy p {
+  overflow-wrap: anywhere;
+}
+
+.ride-code-panel > .compact-button {
+  flex: 0 0 auto;
+}
+
+.ride-code-panel .join-ride-controls {
+  flex: 1 1 100%;
+  width: 100%;
+  min-width: 0;
+  margin-top: 4px !important;
+  margin-left: 56px;
+}
+
+.ride-code-panel .join-ride-controls input {
+  flex: 1 1 180px;
+  min-width: 0 !important;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ride-code-panel .join-ride-controls button {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 600px) {
+  .ride-code-panel {
+    align-items: flex-start;
+  }
+
+  .ride-code-panel .bottom-copy {
+    flex-basis: calc(100% - 60px);
+    min-width: 0;
+  }
+
+  .ride-code-panel .join-ride-controls {
+    margin-left: 0;
+  }
+
+  .ride-code-panel .join-ride-controls input {
+    flex-basis: 100%;
+  }
+}

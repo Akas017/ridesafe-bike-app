@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -10,12 +10,8 @@ import "leaflet/dist/leaflet.css";
 import "./App.css";
 
 
-const initialRiders = [
-  { id: 1, name: "Akash Singh", bike: "Lead Rider", initials: "AS", color: "blue", status: "You", battery: 86 },
-  { id: 2, name: "Rider 02", bike: "Royal Enfield", initials: "R2", color: "purple", status: "Connected", battery: 72 },
-  { id: 3, name: "Rider 03", bike: "KTM Duke", initials: "R3", color: "orange", status: "Connected", battery: 54 },
-  { id: 4, name: "Rider 04", bike: "Bajaj Dominar", initials: "R4", color: "green", status: "Last seen: demo", battery: 31 },
-];
+const API_BASE = (import.meta.env.VITE_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const WS_BASE = API_BASE.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
 
 function RecenterMap({ location }) {
   const map = useMap();
@@ -32,8 +28,266 @@ function RecenterMap({ location }) {
   return null;
 }
 
+function distanceBetweenMeters(a, b) {
+  const toRadians = (degrees) => (degrees * Math.PI) / 180;
+  const earthRadiusMeters = 6371000;
+  const dLat = toRadians(b.latitude - a.latitude);
+  const dLng = toRadians(b.longitude - a.longitude);
+  const lat1 = toRadians(a.latitude);
+  const lat2 = toRadians(b.latitude);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return 2 * earthRadiusMeters * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
 function App() {
-  const [riders] = useState(initialRiders);
+  const [remoteRiders, setRemoteRiders] = useState([]);
+  const [distanceKm, setDistanceKm] = useState(() => {
+    const saved = Number(sessionStorage.getItem("ridesafe_distance_km") || 0);
+    return Number.isFinite(saved) && saved >= 0 ? saved : 0;
+  });
+  const [lastGpsUpdate, setLastGpsUpdate] = useState(null);
+  const lastTrackedLocationRef = useRef(null);
+  const [joinCodeInput, setJoinCodeInput] = useState("");
+  const [connectionStatus, setConnectionStatus] = useState("Disconnected");
+  const socketRef = useRef(null);
+  const watchIdRef = useRef(null);
+  const myRiderIdRef = useRef(null);
+  const reconnectTimerRef = useRef(null);
+  const shouldReconnectRef = useRef(false);
+  const activeCodeRef = useRef("");
+  const riders = [
+    { id: "you", name: "You", bike: "Your device", initials: "ME", color: "blue", status: connectionStatus === "Connected" ? "Connected" : "You" },
+    ...remoteRiders.map((rider, index) => ({
+      id: rider.rider_id,
+      name: `Rider ${String(index + 2).padStart(2, "0")}`,
+      bike: "Group rider",
+      initials: `R${index + 2}`,
+      color: "purple",
+      status: "Connected",
+    })),
+  ];
+
+  useEffect(() => {
+    // Restore the current tab's ride after a refresh. sessionStorage survives
+    // reloads in this tab, but is cleared when the tab/session is closed.
+    const savedCode = sessionStorage.getItem("ridesafe_active_ride_code");
+    if (savedCode && /^[A-F0-9]{6}$/.test(savedCode)) {
+      setRideCode(savedCode);
+      setJoinCodeInput(savedCode);
+      connectToRide(savedCode);
+    }
+
+    return () => {
+      // Avoid reconnecting while the component is being torn down.
+      shouldReconnectRef.current = false;
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (watchIdRef.current !== null) {
+        navigator.geolocation?.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      socketRef.current?.close();
+    };
+  }, []);
+
+  function disconnectRide() {
+    // A user-requested leave must not trigger automatic reconnection.
+    shouldReconnectRef.current = false;
+    activeCodeRef.current = "";
+    sessionStorage.removeItem("ridesafe_active_ride_code");
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (watchIdRef.current !== null) {
+      navigator.geolocation?.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    socketRef.current?.close(1000, "Rider left ride");
+    socketRef.current = null;
+    myRiderIdRef.current = null;
+    setRemoteRiders([]);
+    setDistanceKm(0);
+    sessionStorage.removeItem("ridesafe_distance_km");
+    lastTrackedLocationRef.current = null;
+    setLastGpsUpdate(null);
+    setConnectionStatus("Disconnected");
+    setRideStarted(false);
+    setRideCode("");
+    setJoinCodeInput("");
+    setNotice("You left the ride.");
+  }
+
+  function connectToRide(code) {
+    const normalizedCode = code.trim().toUpperCase();
+    if (!/^[A-F0-9]{6}$/.test(normalizedCode)) {
+      setNotice("Enter a valid 6-character ride code.");
+      return;
+    }
+
+    const previouslySavedCode = sessionStorage.getItem("ridesafe_active_ride_code");
+    if (previouslySavedCode && previouslySavedCode !== normalizedCode) {
+      setDistanceKm(0);
+      sessionStorage.removeItem("ridesafe_distance_km");
+      lastTrackedLocationRef.current = null;
+      setLastGpsUpdate(null);
+    }
+
+    shouldReconnectRef.current = true;
+    activeCodeRef.current = normalizedCode;
+    sessionStorage.setItem("ridesafe_active_ride_code", normalizedCode);
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    socketRef.current?.close();
+    if (watchIdRef.current !== null) {
+      navigator.geolocation?.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setRemoteRiders([]);
+    setGpsError("");
+    setConnectionStatus("Connecting...");
+
+    const socket = new WebSocket(`${WS_BASE}/ws/rides/${normalizedCode}`);
+    socketRef.current = socket;
+
+    socket.onopen = () => {
+      if (socketRef.current !== socket) return;
+      setRideCode(normalizedCode);
+      setRideStarted(true);
+      setConnectionStatus("Connected");
+      setNotice("Connected to ride. Allow location access to share your position.");
+      if (!navigator.geolocation) {
+        setGpsError("This browser does not support location sharing.");
+        return;
+      }
+
+      if (watchIdRef.current !== null) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      watchIdRef.current = navigator.geolocation.watchPosition(
+        (position) => {
+          const nextLocation = {
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+            accuracy: Math.round(position.coords.accuracy),
+          };
+          setLocation(nextLocation);
+          setLastGpsUpdate(Date.now());
+
+          // Estimate distance from consecutive GPS fixes. Ignore tiny GPS drift
+          // and implausibly large jumps caused by inaccurate fixes.
+          const previousLocation = lastTrackedLocationRef.current;
+          if (previousLocation) {
+            const deltaMeters = distanceBetweenMeters(previousLocation, nextLocation);
+            const driftThreshold = Math.max(
+              8,
+              Math.min(25, (previousLocation.accuracy + nextLocation.accuracy) * 0.08)
+            );
+            if (deltaMeters >= driftThreshold && deltaMeters <= 1000) {
+              setDistanceKm((currentKm) => {
+                const nextKm = currentKm + deltaMeters / 1000;
+                sessionStorage.setItem("ridesafe_distance_km", String(nextKm));
+                return nextKm;
+              });
+            }
+          }
+          lastTrackedLocationRef.current = nextLocation;
+
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({
+              type: "location",
+              lat: nextLocation.latitude,
+              lng: nextLocation.longitude,
+              accuracy: nextLocation.accuracy,
+            }));
+          }
+        },
+        (error) => {
+          const messages = {
+            1: "Location permission denied. Enable location to share your position.",
+            2: "Location is unavailable. Check your device settings.",
+            3: "Location request timed out. Try again.",
+          };
+          setGpsError(messages[error.code] || "Unable to share your location.");
+        },
+        { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+      );
+    };
+
+    socket.onmessage = (event) => {
+      if (socketRef.current !== socket) return;
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (message.type === "welcome") {
+        myRiderIdRef.current = message.rider_id;
+        setRemoteRiders((message.riders || []).filter(
+          (rider) => rider.rider_id !== message.rider_id
+        ));
+      } else if (message.type === "rider_location") {
+        setRemoteRiders((current) => [
+          ...current.filter((rider) => rider.rider_id !== message.rider_id),
+          message,
+        ]);
+      } else if (message.type === "rider_left") {
+        setRemoteRiders((current) =>
+          current.filter((rider) => rider.rider_id !== message.rider_id)
+        );
+      }
+    };
+
+    socket.onerror = () => {
+      setConnectionStatus("Connection error");
+      setNotice("Could not connect. Check the backend URL and try again.");
+    };
+
+    socket.onclose = (event) => {
+      if (socketRef.current !== socket) return;
+
+      setConnectionStatus("Disconnected");
+      if (watchIdRef.current !== null) {
+        navigator.geolocation?.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      socketRef.current = null;
+
+      if (event.code === 1008) {
+        // The backend rejected the code, so don't retry forever.
+        shouldReconnectRef.current = false;
+        activeCodeRef.current = "";
+        sessionStorage.removeItem("ridesafe_active_ride_code");
+        setNotice("Ride not found or ride code invalid. Create a new ride or check the code.");
+        setRideStarted(false);
+        setRideCode("");
+        return;
+      }
+
+      if (shouldReconnectRef.current && activeCodeRef.current) {
+        setConnectionStatus("Reconnecting...");
+        setNotice("Connection interrupted. Trying to reconnect to your ride...");
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+        }
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (shouldReconnectRef.current && activeCodeRef.current) {
+            connectToRide(activeCodeRef.current);
+          }
+        }, 1500);
+      }
+    };
+  }
   const [location, setLocation] = useState(null);
   const [gpsError, setGpsError] = useState("");
   const [gpsLoading, setGpsLoading] = useState(false);
@@ -80,11 +334,18 @@ function App() {
     );
   }
 
-  function createRide() {
-    const code = "RIDE-" + Math.random().toString(36).slice(2, 6).toUpperCase();
-    setRideCode(code);
-    setRideStarted(true);
-    setNotice("Demo ride created! Share the code with your group.");
+  async function createRide() {
+    try {
+      setNotice("Creating ride...");
+      const response = await fetch(`${API_BASE}/api/rides`, { method: "POST" });
+      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+      const data = await response.json();
+      setRideCode(data.ride_code);
+      setJoinCodeInput(data.ride_code);
+      connectToRide(data.ride_code);
+    } catch (error) {
+      setNotice(`Could not create ride: ${error.message}. Is the FastAPI backend running?`);
+    }
   }
 
   async function copyCode() {
@@ -158,7 +419,7 @@ function App() {
         <header className="topbar">
           <div className="breadcrumb">Workspace <span>/</span> {activeTab}</div>
           <div className="top-actions">
-            <span className="demo-pill"><i /> DEMO MODE</span>
+            <span className="demo-pill"><i /> {rideStarted ? "LIVE RIDE" : "READY"}</span>
             <button className="icon-button" title="Notifications" onClick={() => setNotice("No new notifications.")}>♧</button>
             <div className="avatar blue small-avatar">AS</div>
           </div>
@@ -231,7 +492,7 @@ function App() {
                 <span className="stat-icon violet">♧</span>
               </div>
               <div className="stat-number">{riders.length}<span className="stat-unit"> riders</span></div>
-              <p className="stat-foot"><span className="green-text">●</span> Sample group members</p>
+              <p className="stat-foot"><span className="green-text">●</span> Live ride members</p>
             </div>
             <div className="stat-card">
               <div className="stat-top">
@@ -239,15 +500,21 @@ function App() {
                 <span className="stat-icon orange">⌖</span>
               </div>
               <div className="stat-number status-number">{rideStarted ? "Ready" : "Not started"}</div>
-              <p className="stat-foot">{rideStarted ? "Demo ride created" : "Start when your group is ready"}</p>
+              <p className="stat-foot">{rideStarted ? connectionStatus : "Start when your group is ready"}</p>
             </div>
             <div className="stat-card">
               <div className="stat-top">
                 <span>Distance</span>
                 <span className="stat-icon cyan">↗</span>
               </div>
-              <div className="stat-number">0.0 <span className="stat-unit">km</span></div>
-              <p className="stat-foot">No GPS data recorded</p>
+              <div className="stat-number">{distanceKm.toFixed(2)} <span className="stat-unit">km</span></div>
+              <p className="stat-foot">
+                {lastGpsUpdate
+                  ? `GPS updated ${new Date(lastGpsUpdate).toLocaleTimeString()}`
+                  : location
+                    ? "Location available; start a ride to record distance"
+                    : "No GPS data recorded"}
+              </p>
             </div>
             <div className="stat-card">
               <div className="stat-top">
@@ -307,6 +574,28 @@ function App() {
                       </Popup>
                     </CircleMarker>
                   )}
+
+                  {remoteRiders.map((rider) => (
+                    <CircleMarker
+                      key={rider.rider_id}
+                      center={[rider.lat, rider.lng]}
+                      radius={8}
+                      pathOptions={{
+                        color: "#ffffff",
+                        weight: 2,
+                        fillColor: "#8b5cf6",
+                        fillOpacity: 1,
+                      }}
+                    >
+                      <Popup>
+                        <strong>Group rider</strong>
+                        <br />
+                        Updated: {new Date(rider.updated_at).toLocaleTimeString()}
+                        <br />
+                        Accuracy: approximately {Math.round(rider.accuracy)} metres
+                      </Popup>
+                    </CircleMarker>
+                  ))}
                 </MapContainer>
 
                 {!location && (
@@ -320,7 +609,7 @@ function App() {
                 <div className="legend"><span className="legend-dot blue-dot" /> You</div>
                 <div className="legend"><span className="legend-dot purple-dot" /> Group riders</div>
                 <div className="legend"><span className="legend-dot green-dot" /> Destination</div>
-                <button className="text-button" onClick={() => setNotice("Real maps and GPS tracking will be added in the next stage.")}>
+                <button className="text-button" onClick={() => setNotice("Live rider markers update as other riders share GPS coordinates.")}>
                   Map details ↗
                 </button>
               </div>
@@ -330,7 +619,7 @@ function App() {
               <div className="panel-header">
                 <div>
                   <h2>Your riders</h2>
-                  <p>People in your demo group</p>
+                  <p>Riders currently sharing location</p>
                 </div>
                 <span className="count-badge">{riders.length}</span>
               </div>
@@ -354,7 +643,7 @@ function App() {
               <button className="secondary-button full-button" onClick={() => setNotice("Adding real riders requires the backend and group-joining feature.")}>
                 ＋ Invite a rider
               </button>
-              <p className="panel-footnote">Sample profiles · No riders connected yet</p>
+              <p className="panel-footnote">{remoteRiders.length} other rider(s) sharing location · {connectionStatus}</p>
             </div>
           </section>
 
@@ -362,10 +651,10 @@ function App() {
             <div className="panel ride-code-panel">
               <div className="section-icon">🔗</div>
               <div className="bottom-copy">
-                <h3>{rideStarted ? "Your demo ride is ready" : "Start your next adventure"}</h3>
+                <h3>{rideStarted ? "Your ride is active" : "Start your next adventure"}</h3>
                 <p>
                   {rideStarted
-                    ? "Your local demo ride code has been generated."
+                    ? "Share this code with riders you want to join."
                     : "Create a ride and get a shareable code for your group."}
                 </p>
                 {rideCode && (
@@ -375,10 +664,32 @@ function App() {
                   </div>
                 )}
               </div>
-              {!rideStarted && (
+              {!rideStarted ? (
                 <button className="primary-button compact-button" onClick={createRide}>
                   Create ride →
                 </button>
+              ) : (
+                <button className="secondary-button compact-button" onClick={disconnectRide}>
+                  Leave ride
+                </button>
+              )}
+              {!rideStarted && (
+                <div className="join-ride-controls" style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+                  <input
+                    aria-label="Ride code to join"
+                    value={joinCodeInput}
+                    onChange={(event) => setJoinCodeInput(event.target.value.toUpperCase())}
+                    placeholder="Enter 6-character code"
+                    maxLength={6}
+                    style={{ minWidth: 160, padding: "10px 12px", borderRadius: 8, border: "1px solid #d1d5db" }}
+                  />
+                  <button
+                    className="secondary-button compact-button"
+                    onClick={() => connectToRide(joinCodeInput)}
+                  >
+                    Join ride →
+                  </button>
+                </div>
               )}
             </div>
 
